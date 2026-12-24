@@ -43,6 +43,7 @@ jobs:
           - { os: ubuntu-24.04, t: linux-amd64 }
           - { os: ubuntu-24.04-arm, t: linux-arm64 }
           - { os: macos-15, t: darwin-arm64 }
+          - { os: macos-15-intel, t: darwin-amd64 }
           - { os: windows-2025, t: windows-amd64 }
     runs-on: ${{ matrix.os }}
     defaults: { run: { shell: bash } }
@@ -55,7 +56,7 @@ jobs:
           set -eu
           case ${{ matrix.t }} in windows*) x=zip; e=.exe ;; *) x=tar.gz; e= ;; esac
           curl -fsSL --retry 3 -o official.$x https://github.com/johnkerl/miller/releases/download/v6.25.0/miller-6.25.0-${{ matrix.t }}.$x
-          mkdir o p; un() { if [ $x = zip ]; then unzip -q "$1" -d "$2"; else tar xzf "$1" -C "$2"; fi; }
+          mkdir o p; un() { if [ $x = zip ]; then 7z x -y "-o$2" "$1" >/dev/null; else tar xzf "$1" -C "$2"; fi; }
           un official.$x o; un dist/mlr-unofficial-6.25.0-${{ matrix.t }}.$x p
           # both called mlr, since the name is part of some messages
           mkdir a b; cp "$(find o -name "mlr$e" | head -1)" a/mlr$e; cp "$(find p -name "mlr-unofficial$e" | head -1)" b/mlr$e
