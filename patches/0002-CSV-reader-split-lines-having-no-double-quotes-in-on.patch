@@ -1,0 +1,310 @@
+From 089d203a1541cec717bb9c41e4c1cdc2f9bafb97 Mon Sep 17 00:00:00 2001
+From: miller patch agents <agents@example.invalid>
+Date: Thu, 24 Dec 2026 16:16:09 +0000
+Subject: [PATCH 2/8] CSV reader: split lines having no double quotes in one
+ step, and allocate in batches
+
+Without a double quote in the line, the fields are what is between the separators:
+make one string of the line and slice it, rather than copying field by field. The
+old code handles every line with a double quote. Field lists and record entries
+are allocated many at a time.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/go-csv/csv_reader.go       | 73 +++++++++++++++++++++++++++++++--
+ pkg/input/record_reader_csv.go | 17 +++++---
+ pkg/mlrval/record_arena.go     | 74 ++++++++++++++++++++++++++++------
+ 3 files changed, 142 insertions(+), 22 deletions(-)
+
+diff --git a/pkg/go-csv/csv_reader.go b/pkg/go-csv/csv_reader.go
+index 9d9ef53..b6cbc2f 100644
+--- a/pkg/go-csv/csv_reader.go
++++ b/pkg/go-csv/csv_reader.go
+@@ -67,6 +67,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"strings"
+ 	"unicode"
+ 	"unicode/utf8"
+ )
+@@ -179,6 +180,13 @@ type Reader struct {
+ 	// last record returned by Read.
+ 	fieldPositions []position
+ 
++	// unquotedLine is the last line read, if it was split without filling in
++	// fieldPositions. FieldPos then works out the positions if asked.
++	unquotedLine string
++
++	// lastFieldCount is the size of the last record, for use by ReadAppend.
++	lastFieldCount int
++
+ 	// lastRecord is a record cache and only used when ReuseRecord == true.
+ 	lastRecord []string
+ }
+@@ -187,7 +195,7 @@ type Reader struct {
+ func NewReader(r io.Reader) *Reader {
+ 	return &Reader{
+ 		Comma: ',',
+-		r:     bufio.NewReader(r),
++		r:     bufio.NewReaderSize(r, 64*1024),
+ 	}
+ }
+ 
+@@ -209,6 +217,26 @@ func (r *Reader) Read() (record []string, err error) {
+ 	return record, err
+ }
+ 
++// ReadAppend is like Read, but it puts the fields into the free space at the end
++// of slab when there is room for as many fields as the last record had. It
++// returns the slab with that space taken, or a new one if there was no room.
++func (r *Reader) ReadAppend(slab []string) (newSlab []string, record []string, err error) {
++	if cap(slab)-len(slab) < r.lastFieldCount {
++		slab = make([]string, 0, max(cap(slab), r.lastFieldCount))
++	}
++	n := len(slab)
++	record, err = r.readRecord(slab[n:n:cap(slab)])
++	r.lastFieldCount = len(record)
++	if len(record) == 0 {
++		return slab, nil, err
++	}
++	// If the record didn't fit, it is elsewhere, and this space goes unused.
++	if len(record) <= cap(slab)-n {
++		slab = slab[:n+len(record)]
++	}
++	return slab, record[:len(record):len(record)], err
++}
++
+ // FieldPos returns the line and column corresponding to
+ // the start of the field with the given index in the slice most recently
+ // returned by Read. Numbering of lines and columns starts at 1;
+@@ -216,6 +244,14 @@ func (r *Reader) Read() (record []string, err error) {
+ //
+ // If this is called with an out-of-bounds index, it panics.
+ func (r *Reader) FieldPos(field int) (line, column int) {
++	if r.unquotedLine != "" {
++		col := 1
++		for _, field := range strings.Split(r.unquotedLine, string(r.Comma)) {
++			r.fieldPositions = append(r.fieldPositions, position{line: r.numLine, col: col})
++			col += len(field) + 1
++		}
++		r.unquotedLine = ""
++	}
+ 	if field < 0 || field >= len(r.fieldPositions) {
+ 		panic("out of range index passed to FieldPos")
+ 	}
+@@ -336,6 +372,15 @@ func (r *Reader) readRecord(dst []string) ([]string, error) {
+ 		return nil, errRead
+ 	}
+ 
++	// Quick path: without double quotes, the fields are what is between the
++	// separators. One string is made per line, and the fields are slices of it.
++	r.unquotedLine = ""
++	if errRead == nil && r.Comma < utf8.RuneSelf && !r.TrimLeadingSpace && bytes.IndexByte(line, '"') < 0 {
++		r.fieldPositions = r.fieldPositions[:0]
++		r.unquotedLine = string(line[:len(line)-lengthNL(line)])
++		return r.splitUnquoted(dst[:0], r.unquotedLine)
++	}
++
+ 	// Parse each field in the record.
+ 	var err error
+ 	const quoteLen = len(`"`)
+@@ -468,7 +513,29 @@ parseField:
+ 		preIdx = idx
+ 	}
+ 
+-	// Check or update the expected fields per record.
++	return dst, r.checkFieldCount(dst, recLine, err)
++}
++
++// splitUnquoted appends the fields of a line having no double quotes to dst.
++func (r *Reader) splitUnquoted(dst []string, line string) ([]string, error) {
++	comma := byte(r.Comma)
++	if cap(dst) == 0 {
++		dst = make([]string, 0, strings.Count(line, string(r.Comma))+1)
++	}
++	for {
++		i := strings.IndexByte(line, comma)
++		if i < 0 {
++			break
++		}
++		dst = append(dst, line[:i])
++		line = line[i+1:]
++	}
++	dst = append(dst, line)
++	return dst, r.checkFieldCount(dst, r.numLine, nil)
++}
++
++// checkFieldCount checks or updates the expected fields per record.
++func (r *Reader) checkFieldCount(dst []string, recLine int, err error) error {
+ 	if r.FieldsPerRecord > 0 {
+ 		if len(dst) != r.FieldsPerRecord && err == nil {
+ 			err = &ParseError{
+@@ -481,5 +548,5 @@ parseField:
+ 	} else if r.FieldsPerRecord == 0 {
+ 		r.FieldsPerRecord = len(dst)
+ 	}
+-	return dst, err
++	return err
+ }
+diff --git a/pkg/input/record_reader_csv.go b/pkg/input/record_reader_csv.go
+index 1afcf85..31de200 100644
+--- a/pkg/input/record_reader_csv.go
++++ b/pkg/input/record_reader_csv.go
+@@ -116,6 +116,9 @@ type csvRecordBatch struct {
+ 	errs    []csvScanError
+ }
+ 
++// csvFieldSlabSize is the number of fields for which space is allocated at once.
++const csvFieldSlabSize = 4096
++
+ // processHandle returns whether the scanner received a downstream-done signal.
+ // Keep that state across files: the scanner consumes the signal, so the next
+ // file must not wait for another one.
+@@ -191,6 +194,7 @@ func channelizedCSVRecordScanner(
+ 	batch := csvRecordBatch{
+ 		records: make([][]string, 0, recordsPerBatch),
+ 	}
++	fields := make([]string, 0, csvFieldSlabSize)
+ 
+ 	for {
+ 		select {
+@@ -202,8 +206,10 @@ func channelizedCSVRecordScanner(
+ 
+ 		i++
+ 
+-		csvRecord, err := csvReader.Read()
+-		if lib.IsEOF(err) {
++		var csvRecord []string
++		var err error
++		fields, csvRecord, err = csvReader.ReadAppend(fields)
++		if err != nil && lib.IsEOF(err) {
+ 			break
+ 		}
+ 		if err != nil && csvRecord == nil {
+@@ -274,7 +280,6 @@ func (reader *RecordReaderCSV) getRecordBatch(
+ 	recordsAndContexts []*types.RecordAndContext,
+ 	eof bool,
+ ) {
+-	recordsAndContexts = []*types.RecordAndContext{}
+ 	dedupeFieldNames := reader.readerOptions.DedupeFieldNames
+ 
+ 	batch, more := <-csvRecordsChannel
+@@ -282,6 +287,8 @@ func (reader *RecordReaderCSV) getRecordBatch(
+ 		return recordsAndContexts, true
+ 	}
+ 
++	recordsAndContexts = make([]*types.RecordAndContext, 0, len(batch.records))
++
+ 	// Batch-arena: draw all field entries/values for this batch of records from
+ 	// two slabs instead of allocating each field individually. See RecordArena.
+ 	nfields := 0
+@@ -359,9 +366,7 @@ func (reader *RecordReaderCSV) getRecordBatch(
+ 				reader.headerChecked = true
+ 			}
+ 			if reader.headerIsUnique {
+-				for i := range nh {
+-					arena.PutDeferredNew(record, reader.header[i], csvRecord[i])
+-				}
++				arena.PutAllDeferredNew(record, reader.header, csvRecord)
+ 			} else {
+ 				for i := range nh {
+ 					key := reader.header[i]
+diff --git a/pkg/mlrval/record_arena.go b/pkg/mlrval/record_arena.go
+index 35e2b0e..4392bc9 100644
+--- a/pkg/mlrval/record_arena.go
++++ b/pkg/mlrval/record_arena.go
+@@ -23,11 +23,11 @@ const arenaChunkFields = 4096
+ // exhausted), so the size hint passed to NewRecordArena need not be exact: it
+ // only sizes the first slab.
+ type RecordArena struct {
+-	entries []MlrmapEntry
+-	values  []Mlrval
+-	ei      int
+-	vi      int
+-	chunk   int
++	fields []recordField
++	values []Mlrval
++	fi     int
++	vi     int
++	chunk  int
+ 
+ 	// records is a slab of Mlrmap structs vended by NewRecord, so the record
+ 	// container itself is batch-allocated alongside its fields.
+@@ -35,6 +35,12 @@ type RecordArena struct {
+ 	ri      int
+ }
+ 
++// recordField is a record entry along with its value.
++type recordField struct {
++	entry MlrmapEntry
++	value Mlrval
++}
++
+ // arenaChunkRecords is the slab size (in records) for NewRecord. It tracks the
+ // nominal records-per-batch so a batch typically draws from one slab.
+ const arenaChunkRecords = 512
+@@ -113,13 +119,55 @@ func (a *RecordArena) newValue(input string) *Mlrval {
+ }
+ 
+ func (a *RecordArena) newEntry(key string, input string) *MlrmapEntry {
+-	if a.ei >= len(a.entries) {
+-		a.entries = make([]MlrmapEntry, a.chunk)
+-		a.ei = 0
++	if a.fi >= len(a.fields) {
++		a.fields = make([]recordField, a.chunk)
++		a.fi = 0
++	}
++	f := &a.fields[a.fi]
++	a.fi++
++	f.value.mvtype = MT_PENDING
++	f.value.printrep = input
++	f.value.printrepValid = true
++	f.entry.Key = key
++	f.entry.Value = &f.value
++	return &f.entry
++}
++
++// PutAllDeferredNew is PutDeferredNew for each key and input. The mlrmap must
++// be empty, the keys must be distinct, and there must be an input for each key.
++func (a *RecordArena) PutAllDeferredNew(mlrmap *Mlrmap, keys []string, inputs []string) {
++	n := len(keys)
++	if n == 0 {
++		return
++	}
++	if mlrmap.Head != nil || mlrmap.keysToEntries != nil {
++		for i, key := range keys {
++			a.PutDeferredNew(mlrmap, key, inputs[i])
++		}
++		return
++	}
++	if len(a.fields)-a.fi < n {
++		a.fields = make([]recordField, max(a.chunk, n))
++		a.fi = 0
++	}
++	fields := a.fields[a.fi : a.fi+n]
++	a.fi += n
++	inputs = inputs[:len(keys)]
++	var prev *MlrmapEntry
++	for i := range fields {
++		f := &fields[i]
++		f.value.mvtype = MT_PENDING
++		f.value.printrepValid = true
++		f.value.printrep = inputs[i]
++		f.entry.Key = keys[i]
++		f.entry.Value = &f.value
++		if prev != nil {
++			f.entry.Prev = prev
++			prev.Next = &f.entry
++		}
++		prev = &f.entry
+ 	}
+-	e := &a.entries[a.ei]
+-	a.ei++
+-	e.Key = key
+-	e.Value = a.newValue(input)
+-	return e
++	mlrmap.Head = &fields[0].entry
++	mlrmap.Tail = prev
++	mlrmap.FieldCount = int64(n)
+ }

@@ -1,0 +1,103 @@
+From 18b6f5413ec713aea928422d3790295a00e0d0b3 Mon Sep 17 00:00:00 2001
+From: miller patch agents <agents@example.invalid>
+Date: Thu, 24 Dec 2026 16:16:09 +0000
+Subject: [PATCH 3/8] CSV writer: write records needing no quotes as whole
+ lines
+
+When the output has neither colors nor --quote-all nor CRLF, and no field needs
+quotes, put the line together in one buffer. All else goes to the old code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/colorizer/terminal_escape.go |  5 ++++
+ pkg/output/record_writer_csv.go  | 39 ++++++++++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/pkg/colorizer/terminal_escape.go b/pkg/colorizer/terminal_escape.go
+index a41b971..ee8d5bd 100644
+--- a/pkg/colorizer/terminal_escape.go
++++ b/pkg/colorizer/terminal_escape.go
+@@ -72,6 +72,11 @@ func sanitizePayloadForOutput(text string, outputIsStdout bool) string {
+ 	return EscapeTerminalActive(text)
+ }
+ 
++// IsPlainOutput is true if output has neither colors nor sanitizing.
++func IsPlainOutput(outputIsStdout bool) bool {
++	return colorization != ColorizeOutputAlways && (!outputIsStdout || !stdoutIsATTY)
++}
++
+ // SetStdoutIsATTYForTest overrides TTY detection in unit tests.
+ func SetStdoutIsATTYForTest(v bool) {
+ 	stdoutIsATTY = v
+diff --git a/pkg/output/record_writer_csv.go b/pkg/output/record_writer_csv.go
+index 3f0b075..e446bcd 100644
+--- a/pkg/output/record_writer_csv.go
++++ b/pkg/output/record_writer_csv.go
+@@ -4,10 +4,12 @@ import (
+ 	"bufio"
+ 	"fmt"
+ 	"strings"
++	"unicode/utf8"
+ 
+ 	csv "github.com/johnkerl/miller/v6/pkg/go-csv"
+ 
+ 	"github.com/johnkerl/miller/v6/pkg/cli"
++	"github.com/johnkerl/miller/v6/pkg/colorizer"
+ 	"github.com/johnkerl/miller/v6/pkg/mlrval"
+ 	"github.com/johnkerl/miller/v6/pkg/types"
+ )
+@@ -25,6 +27,8 @@ type RecordWriterCSV struct {
+ 	// one record at a time, so a single buffer can be shared across records to
+ 	// avoid a per-record allocation.
+ 	fieldsBuffer []string
++	// lineBuffer is likewise reused, for records having no special cases.
++	lineBuffer []byte
+ }
+ 
+ func NewRecordWriterCSV(writerOptions *cli.TWriterOptions) (*RecordWriterCSV, error) {
+@@ -83,6 +87,14 @@ func (writer *RecordWriterCSV) Write(
+ 		writer.needToPrintHeader = false
+ 	}
+ 
++	if outrec.FieldCount == writer.firstRecordNF && !writer.quoteAll &&
++		!writer.csvWriter.UseCRLF && colorizer.IsPlainOutput(outputIsStdout) {
++		if line, ok := writer.formatPlainRecord(outrec); ok {
++			_, err := bufferedOutputStream.Write(line)
++			return err
++		}
++	}
++
+ 	outputNF := outrec.FieldCount
+ 	if outputNF < writer.firstRecordNF {
+ 		outputNF = writer.firstRecordNF
+@@ -111,3 +123,30 @@ func (writer *RecordWriterCSV) Write(
+ 
+ 	return writer.WriteCSVRecordMaybeColorized(fields, bufferedOutputStream, outputIsStdout, false, writer.quoteAll)
+ }
++
++// formatPlainRecord formats a record as a CSV line. It returns false, for the
++// caller to do it the general way, if the record's keys aren't those of the
++// first record, or if there is a field which needs quotes.
++func (writer *RecordWriterCSV) formatPlainRecord(outrec *mlrval.Mlrmap) ([]byte, bool) {
++	comma := writer.csvWriter.Comma
++	if comma >= utf8.RuneSelf || !validDelim(comma) || outrec.FieldCount == 0 {
++		return nil, false
++	}
++	line := writer.lineBuffer[:0]
++	i := 0
++	for pe := outrec.Head; pe != nil; pe = pe.Next {
++		if pe.Key != writer.firstRecordKeys[i] {
++			return nil, false
++		}
++		i++
++		field := pe.Value.String()
++		if fieldNeedsQuotes(field, comma) {
++			return nil, false
++		}
++		line = append(line, field...)
++		line = append(line, byte(comma))
++	}
++	line[len(line)-1] = '\n'
++	writer.lineBuffer = line
++	return line, true
++}

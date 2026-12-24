@@ -1,0 +1,94 @@
+From 1fbb51d6b41f0b61f2f568d3e5bd49bbd8fb6b73 Mon Sep 17 00:00:00 2001
+From: miller patch agents <agents@example.invalid>
+Date: Thu, 24 Dec 2026 16:16:08 +0000
+Subject: [PATCH 1/8] Build the DSL parser tables on first use
+
+The DSL parser's two big tables are Go maps, filled in at startup by every mlr
+command, also by those which don't use the DSL. Fill them in when the parser first
+runs. The generated entries are left un-reindented so that this stays readable.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/parsing/parser/parser.go | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/pkg/parsing/parser/parser.go b/pkg/parsing/parser/parser.go
+index 05a30f2..88ba489 100644
+--- a/pkg/parsing/parser/parser.go
++++ b/pkg/parsing/parser/parser.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/johnkerl/pgpg/go/lib/pkg/asts"
+ 	liblexers "github.com/johnkerl/pgpg/go/lib/pkg/lexers"
+@@ -44,7 +45,7 @@ func (parser *MlrParser) Parse(lexer liblexers.AbstractLexer, astMode string) (*
+ 			return nil, fmt.Errorf("lexer error: %s", string(lookahead.Lexeme))
+ 		}
+ 		state := stateStack[len(stateStack)-1]
+-		action, ok := MlrParserActions[state][lookahead.Type]
++		action, ok := MlrParserActions()[state][lookahead.Type]
+ 		if !ok {
+ 			return nil, fmt.Errorf("parse error: unexpected %s (%q)", lookahead.Type, string(lookahead.Lexeme))
+ 		}
+@@ -182,7 +183,7 @@ func (parser *MlrParser) Parse(lexer liblexers.AbstractLexer, astMode string) (*
+ 				nodeStack = append(nodeStack, node)
+ 			}
+ 			state = stateStack[len(stateStack)-1]
+-			nextState, ok := MlrParserGotos[state][prod.lhs]
++			nextState, ok := MlrParserGotos()[state][prod.lhs]
+ 			if !ok {
+ 				return nil, fmt.Errorf("parse error: missing goto for %s", prod.lhs)
+ 			}
+@@ -235,7 +236,7 @@ func (parser *MlrParser) ParseOne(lexer liblexers.AbstractLexer, astMode string)
+ 			return nil, false, fmt.Errorf("lexer error: %s", string(lookahead.Lexeme))
+ 		}
+ 		state := stateStack[len(stateStack)-1]
+-		action, ok := MlrParserActions[state][lookahead.Type]
++		action, ok := MlrParserActions()[state][lookahead.Type]
+ 		if !ok {
+ 			return nil, false, fmt.Errorf("parse error: unexpected %s (%q)", lookahead.Type, string(lookahead.Lexeme))
+ 		}
+@@ -373,7 +374,7 @@ func (parser *MlrParser) ParseOne(lexer liblexers.AbstractLexer, astMode string)
+ 				nodeStack = append(nodeStack, node)
+ 			}
+ 			state = stateStack[len(stateStack)-1]
+-			nextState, ok := MlrParserGotos[state][prod.lhs]
++			nextState, ok := MlrParserGotos()[state][prod.lhs]
+ 			if !ok {
+ 				return nil, false, fmt.Errorf("parse error: missing goto for %s", prod.lhs)
+ 			}
+@@ -529,7 +530,9 @@ type MlrParserProduction struct {
+ 	nodeType                    asts.NodeType
+ }
+ 
+-var MlrParserActions = map[int]map[tokens.TokenType]MlrParserAction{
++// MlrParserActions returns the table, which is built when first needed.
++var MlrParserActions = sync.OnceValue(func() map[int]map[tokens.TokenType]MlrParserAction {
++	return map[int]map[tokens.TokenType]MlrParserAction{
+ 	0: {
+ 		tokens.TokenTypeEOF:                    {Kind: MlrParserActionReduce, Target: 2},
+ 		tokens.TokenType("at_lbrack"):          {Kind: MlrParserActionShift, Target: 87},
+@@ -162354,8 +162357,11 @@ var MlrParserActions = map[int]map[tokens.TokenType]MlrParserAction{
+ 		tokens.TokenType("string_literal"):     {Kind: MlrParserActionReduce, Target: 153},
+ 	},
+ }
++})
+ 
+-var MlrParserGotos = map[int]map[asts.NodeType]int{
++// MlrParserGotos returns the table, which is built when first needed.
++var MlrParserGotos = sync.OnceValue(func() map[int]map[asts.NodeType]int {
++	return map[int]map[asts.NodeType]int{
+ 	0: {
+ 		asts.NodeType("AbsentCoalesceTerm"):        1,
+ 		asts.NodeType("AddsubdotTerm"):             2,
+@@ -209965,6 +209971,7 @@ var MlrParserGotos = map[int]map[asts.NodeType]int{
+ 		asts.NodeType("StatementBlockInBraces"): 4439,
+ 	},
+ }
++})
+ 
+ var MlrParserProductions = []MlrParserProduction{
+ 	{lhs: asts.NodeType("__pgpg_start_1"), rhsCount: 1, hasHint: false, hasPassthrough: false, hasParentLiteral: false, hasWithAppendedChildren: false, hasWithPrependedChildren: false, hasWithAdoptedGrandchildren: false, parentIndex: 0, passthroughIndex: 0, parentLiteral: "", childIndices: []int{}, withAppendedChildren: []int{}, withPrependedChildren: []int{}, withAdoptedGrandchildren: []int{}},

@@ -1,0 +1,168 @@
+From 99bae26d5d728dc925ece53a99ee42b9631bf2c8 Mon Sep 17 00:00:00 2001
+From: miller patch agents <agents@example.invalid>
+Date: Thu, 24 Dec 2026 16:16:10 +0000
+Subject: [PATCH 7/8] Percentiles: sort numbers by integer keys, and allocate
+ values in batches
+
+Sort percentile values by integer key if all are numbers, unless there are some
+which are equal but written differently (1 and 1.0): there the result depends on
+the sorting algorithm, so the old one is used.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/mlrval/mlrval_is.go                     | 13 ++++
+ pkg/transformers/utils/percentile_keeper.go | 82 ++++++++++++++++++---
+ 2 files changed, 83 insertions(+), 12 deletions(-)
+
+diff --git a/pkg/mlrval/mlrval_is.go b/pkg/mlrval/mlrval_is.go
+index 91263ac..56383c3 100644
+--- a/pkg/mlrval/mlrval_is.go
++++ b/pkg/mlrval/mlrval_is.go
+@@ -146,3 +146,16 @@ func (mv *Mlrval) IsArrayOrMap() bool {
+ func (mv *Mlrval) IsFunction() bool {
+ 	return mv.mvtype == MT_FUNC
+ }
++
++// IsInterchangeableWith is for numbers which are already known to be equal. It
++// returns true if they have the same type and the same original formatting.
++func (mv *Mlrval) IsInterchangeableWith(other *Mlrval) bool {
++	return mv.mvtype == other.mvtype && mv.printrepValid && other.printrepValid &&
++		mv.printrep == other.printrep
++}
++
++// IsCollectionOrBytes is true for types whose copies need more than the
++// Mlrval itself to be copied.
++func (mv *Mlrval) IsCollectionOrBytes() bool {
++	return mv.mvtype == MT_BYTES || mv.mvtype == MT_ARRAY || mv.mvtype == MT_MAP
++}
+diff --git a/pkg/transformers/utils/percentile_keeper.go b/pkg/transformers/utils/percentile_keeper.go
+index 811a058..5364c8f 100644
+--- a/pkg/transformers/utils/percentile_keeper.go
++++ b/pkg/transformers/utils/percentile_keeper.go
+@@ -3,7 +3,9 @@
+ package utils
+ 
+ import (
++	"cmp"
+ 	"fmt"
++	"slices"
+ 	"sort"
+ 
+ 	"github.com/johnkerl/miller/v6/pkg/bifs"
+@@ -12,6 +14,7 @@ import (
+ 
+ type PercentileKeeper struct {
+ 	data                      []*mlrval.Mlrval
++	free                      []mlrval.Mlrval // space for upcoming values
+ 	sorted                    bool
+ 	doInterpolatedPercentiles bool
+ }
+@@ -24,34 +27,38 @@ func NewPercentileKeeper(
+ 	doInterpolatedPercentiles bool,
+ ) *PercentileKeeper {
+ 	return &PercentileKeeper{
+-		data:                      make([]*mlrval.Mlrval, 0, 1000),
++		data:                      nil,
+ 		sorted:                    false,
+ 		doInterpolatedPercentiles: doInterpolatedPercentiles,
+ 	}
+ }
+ 
+ func (keeper *PercentileKeeper) Reset() {
+-	keeper.data = make([]*mlrval.Mlrval, 0, 1000)
++	keeper.data = nil
+ 	keeper.sorted = false
+ }
+ 
+ func (keeper *PercentileKeeper) Ingest(value *mlrval.Mlrval) {
+-	if len(keeper.data) >= cap(keeper.data) {
+-		newData := make([]*mlrval.Mlrval, len(keeper.data), 2*cap(keeper.data))
+-		copy(newData, keeper.data)
+-		keeper.data = newData
++	if value.IsCollectionOrBytes() {
++		keeper.data = append(keeper.data, value.Copy())
++	} else {
++		if len(keeper.free) == 0 {
++			keeper.free = make([]mlrval.Mlrval, min(max(len(keeper.data), 4), 512))
++		}
++		p := &keeper.free[0]
++		keeper.free = keeper.free[1:]
++		*p = *value
++		keeper.data = append(keeper.data, p)
+ 	}
+-
+-	n := len(keeper.data)
+-
+-	keeper.data = keeper.data[0 : n+1]
+-	keeper.data[n] = value.Copy()
+-
+ 	keeper.sorted = false
+ }
+ 
+ func (keeper *PercentileKeeper) sortIfNecessary() {
+ 	if !keeper.sorted {
++		if keeper.sortByIntegerKeys() {
++			keeper.sorted = true
++			return
++		}
+ 		sort.Slice(keeper.data, func(i, j int) bool {
+ 			return mlrval.LessThan(keeper.data[i], keeper.data[j])
+ 		})
+@@ -59,6 +66,57 @@ func (keeper *PercentileKeeper) sortIfNecessary() {
+ 	}
+ }
+ 
++// sortByIntegerKeys sorts the data if all of it is numbers. It returns false,
++// without having changed anything, if that's not so, or if there are numbers
++// which are equal without being interchangeable, such as 1 and 1.0. For those,
++// which one is where depends on the sorting algorithm.
++func (keeper *PercentileKeeper) sortByIntegerKeys() bool {
++	const maxExactInt = 1 << 53
++	n := len(keeper.data)
++	items := make([]SortItem, n)
++	for i, value := range keeper.data {
++		var f float64
++		switch value.Type() {
++		case mlrval.MT_INT:
++			intval := value.AcquireIntValue()
++			if intval < -maxExactInt || intval > maxExactInt {
++				return false
++			}
++			f = float64(intval)
++		case mlrval.MT_FLOAT:
++			f = value.AcquireFloatValue()
++		default:
++			return false
++		}
++		key, ok := FloatSortKey(f)
++		if !ok {
++			return false
++		}
++		items[i] = SortItem{key, i}
++	}
++
++	slices.SortFunc(items, func(a, b SortItem) int {
++		if c := cmp.Compare(a.Key, b.Key); c != 0 {
++			return c
++		}
++		return a.Index - b.Index
++	})
++
++	for i := 1; i < n; i++ {
++		if items[i].Key == items[i-1].Key &&
++			!keeper.data[items[i].Index].IsInterchangeableWith(keeper.data[items[i-1].Index]) {
++			return false
++		}
++	}
++
++	sorted := make([]*mlrval.Mlrval, n)
++	for i := range items {
++		sorted[i] = keeper.data[items[i].Index]
++	}
++	keeper.data = sorted
++	return true
++}
++
+ func (keeper *PercentileKeeper) Emit(percentile float64) *mlrval.Mlrval {
+ 	if keeper.doInterpolatedPercentiles {
+ 		return keeper.EmitLinearlyInterpolated(percentile)

@@ -1,0 +1,69 @@
+# Builds all programs, then compares each with the official Miller 6.25.0 on that kind of computer.
+name: build and compare
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.26.10", cache: false }
+      - run: |
+          set -eu
+          V=6.25.0; mkdir dist
+          for t in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64; do
+            d=mlr-unofficial-$V-$t; e=; [ "${t%-*}" = windows ] && e=.exe
+            GOOS=${t%-*} GOARCH=${t#*-} ./build.sh "$PWD/dist/$d/mlr-unofficial$e"
+            cp LICENSE-Miller.txt "dist/$d/"; (cd miller-src && GOOS=${t%-*} GOARCH=${t#*-} sh ../tests/licenses.sh) > "dist/$d/THIRD-PARTY-LICENSES.txt"
+            ! grep -q 'NO LICENSE FILE' "dist/$d/THIRD-PARTY-LICENSES.txt"
+            cp README.md "dist/$d/"
+            cd dist
+            if [ "$e" ]; then zip -q -r "$d.zip" "$d"; else tar --sort=name --owner=0 --group=0 --mtime=@1766534400 -czf "$d.tar.gz" "$d"; fi
+            cd ..
+          done
+          cd dist; sha256sum *.tar.gz *.zip > SHA256SUMS; sha256sum */mlr-unofficial* > PROGRAM-SHA256SUMS; cat SHA256SUMS PROGRAM-SHA256SUMS
+      - name: Miller's own tests
+        run: |
+          cd miller-src
+          go test ./pkg/... 2>&1 | grep -v 'no test files'
+          go build -o mlr ./cmd/mlr && go test regression_test.go
+      - uses: actions/upload-artifact@v4
+        with: { name: dist, path: "dist/*.*\ndist/*SUMS" }
+  compare:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, t: linux-amd64 }
+          - { os: ubuntu-24.04-arm, t: linux-arm64 }
+          - { os: macos-15, t: darwin-arm64 }
+          - { os: windows-2025, t: windows-amd64 }
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { shell: bash } }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: dist, path: dist }
+      - run: |
+          set -eu
+          case ${{ matrix.t }} in windows*) x=zip; e=.exe ;; *) x=tar.gz; e= ;; esac
+          curl -fsSL --retry 3 -o official.$x https://github.com/johnkerl/miller/releases/download/v6.25.0/miller-6.25.0-${{ matrix.t }}.$x
+          mkdir o p; un() { if [ $x = zip ]; then unzip -q "$1" -d "$2"; else tar xzf "$1" -C "$2"; fi; }
+          un official.$x o; un dist/mlr-unofficial-6.25.0-${{ matrix.t }}.$x p
+          # both called mlr, since the name is part of some messages
+          mkdir a b; cp "$(find o -name "mlr$e" | head -1)" a/mlr$e; cp "$(find p -name "mlr-unofficial$e" | head -1)" b/mlr$e
+          a/mlr --version; b/mlr --version
+          git clone -q --depth 1 --branch v6.25.0 https://github.com/johnkerl/miller miller-src
+          curl -fsSL --retry 3 -o covid.csv https://raw.githubusercontent.com/nytimes/covid-19-data/master/us-states.csv
+          curl -fsSL --retry 3 -o quakes.csv https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_month.csv
+          (lscpu || sysctl -n machdep.cpu.brand_string || wmic cpu get name) 2>/dev/null | grep -iE 'model name|apple|amd|intel' || true
+          PY=python3; command -v python3 >/dev/null || PY=python
+          $PY tests/compare_suite.py a/mlr$e b/mlr$e miller-src covid.csv:state,date,cases,deaths quakes.csv:place,type,mag,depth
+          $PY tests/bench.py a/mlr$e b/mlr$e

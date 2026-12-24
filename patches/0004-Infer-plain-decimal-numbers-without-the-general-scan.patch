@@ -1,0 +1,177 @@
+From 4d566993345091c77f37a9e3561092dc469291b8 Mon Sep 17 00:00:00 2001
+From: miller patch agents <agents@example.invalid>
+Date: Thu, 24 Dec 2026 16:16:09 +0000
+Subject: [PATCH 4/8] Infer plain decimal numbers without the general scanner
+
+Digits with an optional leading minus and an optional decimal point are by far the
+most common numbers. Parse those directly; a quotient of two exactly represented
+numbers is correctly rounded, and longer ones go to strconv as before. Leading
+zeros, exponents, hex, inf, NaN etc. go to the old code. A test compares both.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/mlrval/mlrval_infer.go            | 93 +++++++++++++++++++++++++++
+ pkg/mlrval/mlrval_infer_plain_test.go | 43 +++++++++++++
+ 2 files changed, 136 insertions(+)
+ create mode 100644 pkg/mlrval/mlrval_infer_plain_test.go
+
+diff --git a/pkg/mlrval/mlrval_infer.go b/pkg/mlrval/mlrval_infer.go
+index 9cbad5f..91eac99 100644
+--- a/pkg/mlrval/mlrval_infer.go
++++ b/pkg/mlrval/mlrval_infer.go
+@@ -19,6 +19,91 @@ func (mv *Mlrval) Type() MVType {
+ 	return mv.mvtype
+ }
+ 
++type plainNumber struct {
++	intval   int64
++	floatval float64
++}
++
++type plainNumberKind int
++
++const (
++	notPlain plainNumberKind = iota
++	plainInt
++	plainFloat
++	// plainLongFloat is as plainFloat, but with too many digits for the value to
++	// have been computed.
++	plainLongFloat
++)
++
++var exactPowersOfTen = [...]float64{
++	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
++	1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
++}
++
++// parsePlainDecimal handles the most common kinds of numbers from data files:
++// digits, optionally with a leading minus sign and/or with a decimal point which
++// has digits on both sides. It returns notPlain for anything else, including
++// for numbers which have leading zeros, for ints with too many digits, and for
++// what is not a number at all: those need the full type-inference logic.
++func parsePlainDecimal(s string) (number plainNumber, kind plainNumberKind) {
++	i := 0
++	negative := false
++	if len(s) > 0 && s[0] == '-' {
++		negative = true
++		i = 1
++	}
++	if i >= len(s) {
++		return number, notPlain
++	}
++	if s[i] == '0' && i+1 < len(s) && s[i+1] != '.' {
++		return number, notPlain
++	}
++	start := i
++	mantissa := uint64(0)
++	for ; i < len(s); i++ {
++		d := s[i] - '0'
++		if d > 9 {
++			break
++		}
++		mantissa = mantissa*10 + uint64(d)
++	}
++	if i == start {
++		return number, notPlain
++	}
++	const maxDigits = 18 // so there is no overflow
++	if i == len(s) {
++		if i-start > maxDigits || (negative && mantissa == 0) {
++			return number, notPlain
++		}
++		number.intval = int64(mantissa)
++		if negative {
++			number.intval = -number.intval
++		}
++		return number, plainInt
++	}
++	if s[i] != '.' || i+1 == len(s) {
++		return number, notPlain
++	}
++	i++
++	places := len(s) - i
++	for ; i < len(s); i++ {
++		d := s[i] - '0'
++		if d > 9 {
++			return number, notPlain
++		}
++		mantissa = mantissa*10 + uint64(d)
++	}
++	if len(s)-1-start > maxDigits || mantissa > 1<<53 {
++		return number, plainLongFloat
++	}
++	// Both of these are exact, so the quotient is correctly rounded.
++	number.floatval = float64(mantissa) / exactPowersOfTen[places]
++	if negative {
++		number.floatval = -number.floatval
++	}
++	return number, plainFloat
++}
++
+ // Support for mlr -S, mlr -A, mlr -O.
+ type tInferrer func(mv *Mlrval) *Mlrval
+ 
+@@ -40,6 +125,14 @@ func SetInferrerStringOnly() {
+ }
+ 
+ func inferNormally(mv *Mlrval) *Mlrval {
++	switch number, kind := parsePlainDecimal(mv.printrep); kind {
++	case plainInt:
++		return mv.SetFromPrevalidatedIntString(mv.printrep, number.intval)
++	case plainFloat:
++		return mv.SetFromPrevalidatedFloatString(mv.printrep, number.floatval)
++	case plainLongFloat:
++		return inferMaybeFloat(mv)
++	}
+ 	scanType := scan.FindScanType(mv.printrep)
+ 	return normalInferrerTable[scanType](mv)
+ }
+diff --git a/pkg/mlrval/mlrval_infer_plain_test.go b/pkg/mlrval/mlrval_infer_plain_test.go
+new file mode 100644
+index 0000000..eef0882
+--- /dev/null
++++ b/pkg/mlrval/mlrval_infer_plain_test.go
+@@ -0,0 +1,43 @@
++package mlrval
++
++import (
++	"math"
++	"math/rand"
++	"strconv"
++	"testing"
++
++	"github.com/johnkerl/miller/v6/pkg/scan"
++)
++
++// The quick path for plain decimal numbers must agree with the general one.
++func TestPlainDecimalInference(t *testing.T) {
++	inputs := []string{
++		"", "-", ".", "0", "-0", "0.0", "-0.0", "00", "007", "-007", "1.", ".5", "-.5", "1.5", "-1.5",
++		"1.2.3", "1-2", "--1", "+1", "1e5", "0x1f", "abc", "00.5", "999999999999999999",
++		"9223372036854775807", "9223372036854775808", "-9223372036854775808",
++		"9007199254740993.0", "0.30000000000000004", "123456789012345678901234567890.5",
++	}
++	for range 20000 {
++		inputs = append(inputs, strconv.FormatFloat(rand.NormFloat64()*1000, 'f', rand.Intn(20), 64))
++	}
++	var store NumberStore
++	for _, input := range inputs {
++		expected := FromDeferredType(input)
++		normalInferrerTable[scan.FindScanType(input)](expected)
++		actuals := []*Mlrval{FromDeferredType(input), FromDeferredType(input)}
++		actuals[0].Type()
++		actuals[1].TypeUsing(&store)
++		for _, actual := range actuals {
++			if actual.mvtype != expected.mvtype || actual.String() != input {
++				t.Fatalf("%q: got type %v, want %v", input, actual.mvtype, expected.mvtype)
++			}
++			if expected.mvtype == MT_INT && actual.AcquireIntValue() != expected.AcquireIntValue() {
++				t.Fatalf("%q: got %v, want %v", input, actual.intf, expected.intf)
++			}
++			if expected.mvtype == MT_FLOAT &&
++				math.Float64bits(actual.AcquireFloatValue()) != math.Float64bits(expected.AcquireFloatValue()) {
++				t.Fatalf("%q: got %v, want %v", input, actual.intf, expected.intf)
++			}
++		}
++	}
++}

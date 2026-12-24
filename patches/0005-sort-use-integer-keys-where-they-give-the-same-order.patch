@@ -1,0 +1,441 @@
+From a285bff25b1abc34b3c76a69896ac07b71d37f65 Mon Sep 17 00:00:00 2001
+From: miller patch agents <agents@example.invalid>
+Date: Thu, 24 Dec 2026 16:16:10 +0000
+Subject: [PATCH 5/8] sort: use integer keys where they give the same ordering,
+ and pass output along in pieces
+
+If all values for a sort key are numbers or empty, or if the sort is lexical, an
+integer can stand for each value in the comparisons. NaN, mixtures of floats with
+ints beyond 2^53, other types, and the other sort flags go to the old code.
+Output is passed along 500 records at a time, as the readers do.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/mlrval/mlrmap_accessors.go            |  14 ++
+ pkg/transformers/aaa_chain_transformer.go |  12 ++
+ pkg/transformers/sort.go                  |  92 ++++++++----
+ pkg/transformers/sort_keys.go             | 162 ++++++++++++++++++++++
+ pkg/transformers/utils/sort_keys.go       |  29 ++++
+ 5 files changed, 284 insertions(+), 25 deletions(-)
+ create mode 100644 pkg/transformers/sort_keys.go
+ create mode 100644 pkg/transformers/utils/sort_keys.go
+
+diff --git a/pkg/mlrval/mlrmap_accessors.go b/pkg/mlrval/mlrmap_accessors.go
+index 65bc4da..a59ce0d 100644
+--- a/pkg/mlrval/mlrmap_accessors.go
++++ b/pkg/mlrval/mlrmap_accessors.go
+@@ -629,6 +629,20 @@ func (mlrmap *Mlrmap) GetSelectedValuesAndJoined(selectedFieldNames []string) (
+ 	return key.String(), mlrvals, true
+ }
+ 
++// CopySelectedValues sets each element of values to a copy of the corresponding
++// field value. It returns false if any of the selected fields is not present.
++// There must be as many values as selected field names.
++func (mlrmap *Mlrmap) CopySelectedValues(selectedFieldNames []string, values []Mlrval) bool {
++	for i, selectedFieldName := range selectedFieldNames {
++		entry := mlrmap.findEntry(selectedFieldName)
++		if entry == nil {
++			return false
++		}
++		values[i] = *entry.Value.Copy()
++	}
++	return true
++}
++
+ // As above but only returns the array. Also, these are references, NOT copies.
+ // For step and join.
+ func (mlrmap *Mlrmap) ReferenceSelectedValues(selectedFieldNames []string) ([]*Mlrval, bool) {
+diff --git a/pkg/transformers/aaa_chain_transformer.go b/pkg/transformers/aaa_chain_transformer.go
+index e75c73e..f59e15b 100644
+--- a/pkg/transformers/aaa_chain_transformer.go
++++ b/pkg/transformers/aaa_chain_transformer.go
+@@ -243,6 +243,10 @@ func runSingleTransformer(
+ 	}
+ }
+ 
++// maxOutputBatch is the most records passed along at once. It is the
++// usual number of records per batch from the record-reader.
++const maxOutputBatch = 500
++
+ // runSingleTransformerBatch passes one batch of records through the
+ // transformer. The boolean return is true on end of record stream. A non-nil
+ // error is a mid-stream transformer failure: the error has already been sent
+@@ -332,6 +336,14 @@ func runSingleTransformerBatch(
+ 		}
+ 	}
+ 
++	// Verbs such as sort produce all their output at end of stream. Passing that
++	// along in pieces lets the rest of the chain, and the record-writer, work on
++	// each piece while it is still in cache.
++	for len(outputRecordsAndContexts) > maxOutputBatch {
++		piece := outputRecordsAndContexts[:maxOutputBatch:maxOutputBatch]
++		outputRecordChannel <- piece
++		outputRecordsAndContexts = outputRecordsAndContexts[maxOutputBatch:]
++	}
+ 	outputRecordChannel <- outputRecordsAndContexts
+ 
+ 	return done, nil
+diff --git a/pkg/transformers/sort.go b/pkg/transformers/sort.go
+index 00f64da..5067fbc 100644
+--- a/pkg/transformers/sort.go
++++ b/pkg/transformers/sort.go
+@@ -362,6 +362,13 @@ func transformerSortParseCLI(
+ //   "pan,1"
+ // * output is made by placing each record, in input order, into the next slot
+ //   for its group
++//
++// The end result is the same as that of a stable sort of the records, as long as
++// the comparators give a consistent ordering of the sort keys. That is so but
++// for a few oddities such as NaN -- see approximateSortTie. So the values are
++// kept as records come in, and at end of stream they are first tried for a
++// stable sort using integer sort keys -- see sort_keys.go. The groups are only
++// formed if that is not possible.
+ 
+ type TransformerSort struct {
+ 	// -- Input
+@@ -370,15 +377,17 @@ type TransformerSort struct {
+ 	doMoveToHead      bool
+ 
+ 	// -- State
+-	// Map from grouping-key string to the latest group made for that string:
+-	byKey map[string]*GroupingKeysAndMlrvals
+-	// All groups, in order of first appearance until sorted:
+-	groups []*GroupingKeysAndMlrvals
+ 	// All records having the sort keys, in input order:
+-	records    []sortRecord
+-	spillGroup []*types.RecordAndContext // e.g. sort by field "a" -- this is for records lacking a field named "a"
++	records []*types.RecordAndContext
++	// Copies of the sort-key values of those records. Each chunk has the values
++	// for sortChunkRecords records, one record after another.
++	valueChunks [][]mlrval.Mlrval
++	spillGroup  []*types.RecordAndContext // e.g. sort by field "a" -- this is for records lacking a field named "a"
+ }
+ 
++// sortChunkRecords is the number of records per chunk of sort-key values.
++const sortChunkRecords = 512
++
+ func NewTransformerSort(
+ 	groupByFieldNames []string,
+ 	comparatorFuncs []mlrval.CmpFuncInt,
+@@ -390,7 +399,6 @@ func NewTransformerSort(
+ 		comparatorFuncs:   comparatorFuncs,
+ 		doMoveToHead:      doMoveToHead,
+ 
+-		byKey:      make(map[string]*GroupingKeysAndMlrvals),
+ 		spillGroup: []*types.RecordAndContext{},
+ 	}
+ 
+@@ -403,9 +411,11 @@ type GroupingKeysAndMlrvals struct {
+ 	next    *int             // next output slot, shared by a run of equal groups
+ }
+ 
+-type sortRecord struct {
+-	record *types.RecordAndContext
+-	group  *GroupingKeysAndMlrvals
++// recordValues returns the sort-key values for the ith record.
++func (tr *TransformerSort) recordValues(i int) []mlrval.Mlrval {
++	n := len(tr.groupByFieldNames)
++	start := (i % sortChunkRecords) * n
++	return tr.valueChunks[i/sortChunkRecords][start : start+n]
+ }
+ 
+ func (tr *TransformerSort) compare(a, b *GroupingKeysAndMlrvals) int {
+@@ -462,25 +472,56 @@ func (tr *TransformerSort) Transform(
+ 			}
+ 		}
+ 
+-		groupingKey, selectedValues, ok := inrec.GetSelectedValuesAndJoined(tr.groupByFieldNames)
+-		if !ok {
++		i := len(tr.records)
++		if i/sortChunkRecords >= len(tr.valueChunks) {
++			tr.valueChunks = append(tr.valueChunks,
++				make([]mlrval.Mlrval, sortChunkRecords*len(tr.groupByFieldNames)))
++		}
++		if !inrec.CopySelectedValues(tr.groupByFieldNames, tr.recordValues(i)) {
+ 			tr.spillGroup = append(tr.spillGroup, inrecAndContext)
+ 			return nil
+ 		}
++		tr.records = append(tr.records, inrecAndContext)
++		return nil
++	}
++
++	// End of record stream.
++	if permutation, ok := tr.sortByIntegerKeys(); ok {
++		out := slices.Grow(*outputRecordsAndContexts, len(tr.records)+len(tr.spillGroup)+1)
++		for _, item := range permutation {
++			out = append(out, tr.records[item.Index])
++		}
++		out = append(out, tr.spillGroup...)
++		*outputRecordsAndContexts = append(out, inrecAndContext)
++		return nil
++	}
+ 
+-		group := tr.byKey[groupingKey]
++	// Map from grouping-key string to the latest group made for that string:
++	byKey := make(map[string]*GroupingKeysAndMlrvals)
++	// All groups, in order of first appearance until sorted:
++	var groups []*GroupingKeysAndMlrvals
++	recordGroups := make([]*GroupingKeysAndMlrvals, len(tr.records))
++	for i := range tr.records {
++		values := tr.recordValues(i)
++		selectedValues := make([]*mlrval.Mlrval, len(values))
++		var key mlrval.GroupingKeyBuilder
++		for k := range values {
++			selectedValues[k] = &values[k]
++			key.Add(values[k].String())
++		}
++		groupingKey := key.String()
++
++		group := byKey[groupingKey]
+ 		// JSON strings and numbers can have the same spelling but sort differently.
+ 		if group == nil || tr.compare(group, &GroupingKeysAndMlrvals{mlrvals: selectedValues}) != 0 {
+ 			group = &GroupingKeysAndMlrvals{mlrvals: selectedValues}
+-			tr.byKey[groupingKey] = group
+-			tr.groups = append(tr.groups, group)
++			byKey[groupingKey] = group
++			groups = append(groups, group)
+ 		}
+ 		group.count++
+-		tr.records = append(tr.records, sortRecord{inrecAndContext, group})
+-		return nil
++		recordGroups[i] = group
+ 	}
+ 
+-	// End of record stream.
+ 	//
+ 	// In the above example, the groups slice is now
+ 	//
+@@ -491,22 +532,23 @@ func (tr *TransformerSort) Transform(
+ 	//
+ 	// and we sort it. The comparator returns negative, zero, or positive when
+ 	// the first group sorts before, with, or after the second.
+-	slices.SortFunc(tr.groups, tr.compare)
++	slices.SortFunc(groups, tr.compare)
+ 
+ 	// Reserve a range for each run of equal groups.
+ 	offset := len(*outputRecordsAndContexts)
+-	for i, group := range tr.groups {
+-		if i > 0 && tr.canSharePosition(tr.groups[i-1], group) {
+-			group.next = tr.groups[i-1].next
++	for i, group := range groups {
++		if i > 0 && tr.canSharePosition(groups[i-1], group) {
++			group.next = groups[i-1].next
+ 		} else {
+ 			group.next = new(offset)
+ 		}
+ 		offset += group.count
+ 	}
+ 	out := slices.Grow(*outputRecordsAndContexts, len(tr.records)+len(tr.spillGroup)+1)[:offset]
+-	for _, entry := range tr.records {
+-		out[*entry.group.next] = entry.record
+-		(*entry.group.next)++
++	for i, record := range tr.records {
++		next := recordGroups[i].next
++		out[*next] = record
++		(*next)++
+ 	}
+ 	out = append(out, tr.spillGroup...)
+ 	*outputRecordsAndContexts = append(out, inrecAndContext)
+diff --git a/pkg/transformers/sort_keys.go b/pkg/transformers/sort_keys.go
+new file mode 100644
+index 0000000..204d10e
+--- /dev/null
++++ b/pkg/transformers/sort_keys.go
+@@ -0,0 +1,162 @@
++// Support for the sort verb: sorting by integer keys which have the same ordering
++// as the sort-key values.
++
++package transformers
++
++import (
++	"cmp"
++	"math"
++	"reflect"
++	"slices"
++
++	"github.com/johnkerl/miller/v6/pkg/mlrval"
++	"github.com/johnkerl/miller/v6/pkg/transformers/utils"
++)
++
++func isSameComparator(a, b mlrval.CmpFuncInt) bool {
++	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
++}
++
++// sortByIntegerKeys returns the record numbers in sorted order, with ties in
++// input order. It returns false if the ordering cannot be expressed using
++// integer keys.
++func (tr *TransformerSort) sortByIntegerKeys() ([]utils.SortItem, bool) {
++	n := len(tr.records)
++	columns := make([][]uint64, len(tr.comparatorFuncs))
++	for k, comparator := range tr.comparatorFuncs {
++		keys := make([]uint64, n)
++		ok := false
++		descending := false
++		switch {
++		case isSameComparator(comparator, mlrval.NumericAscendingComparator):
++			ok = tr.numericSortKeys(k, keys)
++		case isSameComparator(comparator, mlrval.NumericDescendingComparator):
++			ok = tr.numericSortKeys(k, keys)
++			descending = true
++		case isSameComparator(comparator, mlrval.LexicalAscendingComparator):
++			ok = tr.lexicalSortKeys(k, keys)
++		case isSameComparator(comparator, mlrval.LexicalDescendingComparator):
++			ok = tr.lexicalSortKeys(k, keys)
++			descending = true
++		}
++		if !ok {
++			return nil, false
++		}
++		if descending {
++			for i := range keys {
++				keys[i] = ^keys[i]
++			}
++		}
++		columns[k] = keys
++	}
++
++	items := make([]utils.SortItem, n)
++	for i := range items {
++		items[i] = utils.SortItem{Key: columns[0][i], Index: i}
++	}
++
++	slices.SortFunc(items, func(a, b utils.SortItem) int {
++		if c := cmp.Compare(a.Key, b.Key); c != 0 {
++			return c
++		}
++		for _, keys := range columns[1:] {
++			if c := cmp.Compare(keys[a.Index], keys[b.Index]); c != 0 {
++				return c
++			}
++		}
++		return cmp.Compare(a.Index, b.Index)
++	})
++	return items, true
++}
++
++// numericSortKeys sets keys having the same ordering as the numerical ordering
++// of the kth sort-key values. It returns false if they are not all numbers or
++// empty, or if the comparison of numbers is inexact.
++func (tr *TransformerSort) numericSortKeys(k int, keys []uint64) bool {
++	const voidKey = math.MaxUint64 // empty values are after the numbers
++	const maxExactInt = 1 << 53
++	const signBit = 1 << 63
++
++	allInts, exact := true, true
++	for i := range keys {
++		value := &tr.recordValues(i)[k]
++		switch value.Type() {
++		case mlrval.MT_INT:
++			n := value.AcquireIntValue()
++			if n < -maxExactInt || n > maxExactInt {
++				exact = false
++			}
++			keys[i] = uint64(n) ^ signBit
++			if keys[i] == voidKey {
++				return false
++			}
++		case mlrval.MT_FLOAT:
++			allInts = false
++			key, ok := utils.FloatSortKey(value.AcquireFloatValue())
++			if !ok {
++				return false
++			}
++			keys[i] = key
++		case mlrval.MT_VOID:
++			keys[i] = voidKey
++		default:
++			return false
++		}
++	}
++	if allInts {
++		return true
++	}
++	if !exact {
++		return false
++	}
++	// Ints compare to floats as floats.
++	for i := range keys {
++		value := &tr.recordValues(i)[k]
++		if value.Type() == mlrval.MT_INT {
++			keys[i], _ = utils.FloatSortKey(float64(value.AcquireIntValue()))
++		}
++	}
++	return true
++}
++
++// lexicalSortKeys sets keys having the same ordering as the kth sort-key values
++// have when taken as strings. It returns false if there is a value for which
++// equality is not transitive as a number -- see canSharePosition.
++func (tr *TransformerSort) lexicalSortKeys(k int, keys []uint64) bool {
++	numbers := make(map[string]int)
++	var distinct []string
++	for i := range keys {
++		s := tr.recordValues(i)[k].String()
++		number, ok := numbers[s]
++		if !ok {
++			if len(tr.comparatorFuncs) > 1 && !isExactAsNumber(s) {
++				return false
++			}
++			number = len(distinct)
++			numbers[s] = number
++			distinct = append(distinct, s)
++		}
++		keys[i] = uint64(number)
++	}
++	slices.Sort(distinct)
++	ranks := make([]uint64, len(distinct))
++	for rank, s := range distinct {
++		ranks[numbers[s]] = uint64(rank)
++	}
++	for i := range keys {
++		keys[i] = ranks[keys[i]]
++	}
++	return true
++}
++
++func isExactAsNumber(s string) bool {
++	if s == "" {
++		return true
++	}
++	c := s[0] | 0x20
++	if c >= 'a' && c <= 'z' && c != 'n' && c != 'i' {
++		return true
++	}
++	f, ok := mlrval.FromInferredType(s).GetNumericToFloatValue()
++	return !ok || math.Abs(f) < 1<<53
++}
+diff --git a/pkg/transformers/utils/sort_keys.go b/pkg/transformers/utils/sort_keys.go
+new file mode 100644
+index 0000000..6e01ce2
+--- /dev/null
++++ b/pkg/transformers/utils/sort_keys.go
+@@ -0,0 +1,29 @@
++// Support for sorting by integer keys
++
++package utils
++
++import (
++	"math"
++)
++
++// SortItem is an integer sort key along with the position of what it is for.
++type SortItem struct {
++	Key   uint64
++	Index int
++}
++
++// FloatSortKey returns an integer which has the same ordering as the float, or
++// false for NaN.
++func FloatSortKey(f float64) (uint64, bool) {
++	if f != f {
++		return 0, false
++	}
++	if f == 0 { // same for negative zero
++		return 1 << 63, true
++	}
++	key := math.Float64bits(f)
++	if key>>63 != 0 {
++		return ^key, true
++	}
++	return key | 1<<63, true
++}

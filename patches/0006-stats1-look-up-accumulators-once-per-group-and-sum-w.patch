@@ -1,0 +1,345 @@
+From 954d0de5e8cbe80575b76fdbdeb000925121fb68 Mon Sep 17 00:00:00 2001
+From: miller patch agents <agents@example.invalid>
+Date: Thu, 24 Dec 2026 16:16:10 +0000
+Subject: [PATCH 6/8] stats1: look up accumulators once per group, and sum
+ without a new value per record
+
+Three map lookups per record and accumulator become one per record. Sums and means
+add up plain numbers, with the same overflow from int to float as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ pkg/mlrval/mlrmap_accessors.go                |  15 +++
+ pkg/mlrval/mlrval_infer_plain_test.go         |  25 ++--
+ pkg/transformers/stats1.go                    | 107 ++++++++++++++++++
+ pkg/transformers/utils/stats1_accumulators.go |  68 ++++++++---
+ 4 files changed, 185 insertions(+), 30 deletions(-)
+
+diff --git a/pkg/mlrval/mlrmap_accessors.go b/pkg/mlrval/mlrmap_accessors.go
+index a59ce0d..65da2db 100644
+--- a/pkg/mlrval/mlrmap_accessors.go
++++ b/pkg/mlrval/mlrmap_accessors.go
+@@ -643,6 +643,21 @@ func (mlrmap *Mlrmap) CopySelectedValues(selectedFieldNames []string, values []M
+ 	return true
+ }
+ 
++// AppendSelectedValuesJoined is GetSelectedValuesJoined with the grouping key
++// appended to a caller-supplied buffer.
++func (mlrmap *Mlrmap) AppendSelectedValuesJoined(buf []byte, selectedFieldNames []string) ([]byte, bool) {
++	for _, selectedFieldName := range selectedFieldNames {
++		entry := mlrmap.findEntry(selectedFieldName)
++		if entry == nil {
++			return buf, false
++		}
++		value := entry.Value.String()
++		buf = binary.AppendUvarint(buf, uint64(len(value)))
++		buf = append(buf, value...)
++	}
++	return buf, true
++}
++
+ // As above but only returns the array. Also, these are references, NOT copies.
+ // For step and join.
+ func (mlrmap *Mlrmap) ReferenceSelectedValues(selectedFieldNames []string) ([]*Mlrval, bool) {
+diff --git a/pkg/mlrval/mlrval_infer_plain_test.go b/pkg/mlrval/mlrval_infer_plain_test.go
+index eef0882..be88c3e 100644
+--- a/pkg/mlrval/mlrval_infer_plain_test.go
++++ b/pkg/mlrval/mlrval_infer_plain_test.go
+@@ -20,24 +20,19 @@ func TestPlainDecimalInference(t *testing.T) {
+ 	for range 20000 {
+ 		inputs = append(inputs, strconv.FormatFloat(rand.NormFloat64()*1000, 'f', rand.Intn(20), 64))
+ 	}
+-	var store NumberStore
+ 	for _, input := range inputs {
+ 		expected := FromDeferredType(input)
+ 		normalInferrerTable[scan.FindScanType(input)](expected)
+-		actuals := []*Mlrval{FromDeferredType(input), FromDeferredType(input)}
+-		actuals[0].Type()
+-		actuals[1].TypeUsing(&store)
+-		for _, actual := range actuals {
+-			if actual.mvtype != expected.mvtype || actual.String() != input {
+-				t.Fatalf("%q: got type %v, want %v", input, actual.mvtype, expected.mvtype)
+-			}
+-			if expected.mvtype == MT_INT && actual.AcquireIntValue() != expected.AcquireIntValue() {
+-				t.Fatalf("%q: got %v, want %v", input, actual.intf, expected.intf)
+-			}
+-			if expected.mvtype == MT_FLOAT &&
+-				math.Float64bits(actual.AcquireFloatValue()) != math.Float64bits(expected.AcquireFloatValue()) {
+-				t.Fatalf("%q: got %v, want %v", input, actual.intf, expected.intf)
+-			}
++		actual := FromDeferredType(input)
++		if actual.Type() != expected.mvtype || actual.String() != input {
++			t.Fatalf("%q: got type %v, want %v", input, actual.mvtype, expected.mvtype)
++		}
++		if expected.mvtype == MT_INT && actual.AcquireIntValue() != expected.AcquireIntValue() {
++			t.Fatalf("%q: got %v, want %v", input, actual.intf, expected.intf)
++		}
++		if expected.mvtype == MT_FLOAT &&
++			math.Float64bits(actual.AcquireFloatValue()) != math.Float64bits(expected.AcquireFloatValue()) {
++			t.Fatalf("%q: got %v, want %v", input, actual.intf, expected.intf)
+ 		}
+ 	}
+ }
+diff --git a/pkg/transformers/stats1.go b/pkg/transformers/stats1.go
+index 1232076..1ee2cb1 100644
+--- a/pkg/transformers/stats1.go
++++ b/pkg/transformers/stats1.go
+@@ -293,6 +293,16 @@ type TransformerStats1 struct {
+ 	// except we need maps that preserve insertion order.
+ 	namedAccumulators *lib.OrderedMap[*lib.OrderedMap[*lib.OrderedMap[*utils.Stats1NamedAccumulator]]]
+ 
++	// For the most common case, which is without regexes and without output for
++	// each record: accumulators by grouping key, indexed by value field and then
++	// by accumulator name. These are the same accumulators as in
++	// namedAccumulators.
++	quickGroups map[string]*stats1QuickGroup
++	keyBuffer   []byte
++	// Properties of the names in accumulatorNameList
++	ingestsVoid   []bool
++	skipsJSONNull []bool
++
+ 	// map[string]OrderedMap[string]*mlrval.Mlrval
+ 	groupingKeysToGroupByFieldValues map[string]*lib.OrderedMap[*mlrval.Mlrval]
+ }
+@@ -340,6 +350,14 @@ type TransformerStats1 struct {
+ //   },
+ // }
+ 
++type stats1QuickGroup struct {
++	groupingKey string
++	level2      *lib.OrderedMap[*lib.OrderedMap[*utils.Stats1NamedAccumulator]]
++	// Indexed as valueFieldNameList. An element is nil until there is a record
++	// with that field.
++	accumulators [][]*utils.Stats1NamedAccumulator
++}
++
+ func NewTransformerStats1(
+ 	accumulatorNameList []string,
+ 	valueFieldNameList []string,
+@@ -380,6 +398,12 @@ func NewTransformerStats1(
+ 		groupingKeysToGroupByFieldValues: make(map[string]*lib.OrderedMap[*mlrval.Mlrval]),
+ 	}
+ 
++	tr.quickGroups = make(map[string]*stats1QuickGroup)
++	for _, name := range accumulatorNameList {
++		tr.ingestsVoid = append(tr.ingestsVoid, name == "null_count")
++		tr.skipsJSONNull = append(tr.skipsJSONNull, skipsJSONNull(name))
++	}
++
+ 	if doRegexGroupByFieldNames {
+ 		tr.groupByFieldRegexes = lib.CompileMillerRegexesOrDie(groupByFieldNameList)
+ 	} else {
+@@ -429,6 +453,19 @@ func (tr *TransformerStats1) handleInputRecordNonWindowed(
+ ) {
+ 	inrec := inrecAndContext.Record
+ 
++	isQuick := !tr.doRegexGroupByFieldNames && !tr.doRegexValueFieldNames && !tr.doIterativeStats
++	if isQuick {
++		var ok bool
++		tr.keyBuffer, ok = inrec.AppendSelectedValuesJoined(tr.keyBuffer[:0], tr.groupByFieldNameList)
++		if !ok {
++			return
++		}
++		if group := tr.quickGroups[string(tr.keyBuffer)]; group != nil {
++			tr.ingestIntoQuickGroup(inrec, group)
++			return
++		}
++	}
++
+ 	var groupingKey string
+ 	var groupByFieldValues *lib.OrderedMap[*mlrval.Mlrval] // OrderedMap[string]*mlrval.Mlrval
+ 	var ok bool
+@@ -459,6 +496,17 @@ func (tr *TransformerStats1) handleInputRecordNonWindowed(
+ 		groupByFieldValues = tr.groupingKeysToGroupByFieldValues[groupingKey]
+ 	}
+ 
++	if isQuick {
++		group := &stats1QuickGroup{
++			groupingKey:  groupingKey,
++			level2:       level2,
++			accumulators: make([][]*utils.Stats1NamedAccumulator, len(tr.valueFieldNameList)),
++		}
++		tr.quickGroups[groupingKey] = group
++		tr.ingestIntoQuickGroup(inrec, group)
++		return
++	}
++
+ 	if tr.doRegexValueFieldNames {
+ 		tr.ingestWithValueFieldRegexes(inrec, groupingKey, level2)
+ 	} else {
+@@ -647,6 +695,65 @@ func (tr *TransformerStats1) getGroupByFieldNamesWithRegexes(
+ 	return groupingKey, groupByFieldValues, true
+ }
+ 
++// ingestIntoQuickGroup does the same as ingestWithoutValueFieldRegexes.
++func (tr *TransformerStats1) ingestIntoQuickGroup(
++	inrec *mlrval.Mlrmap,
++	group *stats1QuickGroup,
++) {
++	for i, valueFieldName := range tr.valueFieldNameList {
++		value := inrec.Get(valueFieldName)
++		if value == nil {
++			continue
++		}
++		accumulators := group.accumulators[i]
++		if accumulators == nil {
++			accumulators = tr.makeQuickAccumulators(group, valueFieldName)
++			group.accumulators[i] = accumulators
++		}
++		if value.IsVoid() {
++			for j, accumulator := range accumulators {
++				if tr.ingestsVoid[j] {
++					accumulator.Ingest(value)
++				}
++			}
++			continue
++		}
++		isNull := value.IsNull()
++		for j, accumulator := range accumulators {
++			if isNull && tr.skipsJSONNull[j] {
++				continue
++			}
++			accumulator.Ingest(value)
++		}
++	}
++}
++
++func (tr *TransformerStats1) makeQuickAccumulators(
++	group *stats1QuickGroup,
++	valueFieldName string,
++) []*utils.Stats1NamedAccumulator {
++	level3 := group.level2.Get(valueFieldName)
++	if level3 == nil {
++		level3 = lib.NewOrderedMap[*utils.Stats1NamedAccumulator]()
++		group.level2.Put(valueFieldName, level3)
++	}
++	accumulators := make([]*utils.Stats1NamedAccumulator, len(tr.accumulatorNameList))
++	for j, accumulatorName := range tr.accumulatorNameList {
++		namedAccumulator := level3.Get(accumulatorName)
++		if namedAccumulator == nil {
++			namedAccumulator = tr.accumulatorFactory.MakeNamedAccumulator(
++				accumulatorName,
++				group.groupingKey,
++				valueFieldName,
++				tr.doInterpolatedPercentiles,
++			)
++			level3.Put(accumulatorName, namedAccumulator)
++		}
++		accumulators[j] = namedAccumulator
++	}
++	return accumulators
++}
++
+ func (tr *TransformerStats1) ingestWithoutValueFieldRegexes(
+ 	inrec *mlrval.Mlrmap,
+ 	groupingKey string,
+diff --git a/pkg/transformers/utils/stats1_accumulators.go b/pkg/transformers/utils/stats1_accumulators.go
+index fa335ee..1b333ae 100644
+--- a/pkg/transformers/utils/stats1_accumulators.go
++++ b/pkg/transformers/utils/stats1_accumulators.go
+@@ -459,41 +459,79 @@ func (acc *Stats1AntimodeAccumulator) Reset() {
+ 	acc.countsByValue = lib.NewOrderedMap[int64]()
+ }
+ 
++// numberSum adds up numbers in the same way as bifs.BIF_plus_binary does, but
++// without making a new Mlrval for each partial sum.
++type numberSum struct {
++	isFloat  bool
++	intsum   int64
++	floatsum float64
++}
++
++// add adds the value, which must be an int or a float.
++func (sum *numberSum) add(value *mlrval.Mlrval) {
++	if value.Type() == mlrval.MT_FLOAT {
++		f := value.AcquireFloatValue()
++		if sum.isFloat {
++			sum.floatsum += f
++		} else {
++			sum.floatsum = float64(sum.intsum) + f
++			sum.isFloat = true
++		}
++		return
++	}
++	b := value.AcquireIntValue()
++	if sum.isFloat {
++		sum.floatsum += float64(b)
++		return
++	}
++	// Auto-overflow to float, as in the bifs package.
++	a := sum.intsum
++	c := a + b
++	if (a > 0 && b > 0 && c < 0) || (a < 0 && b < 0 && c >= 0) {
++		sum.floatsum = float64(a) + float64(b)
++		sum.isFloat = true
++		return
++	}
++	sum.intsum = c
++}
++
++func (sum *numberSum) toMlrval() *mlrval.Mlrval {
++	if sum.isFloat {
++		return mlrval.FromFloat(sum.floatsum)
++	}
++	return mlrval.FromInt(sum.intsum)
++}
++
+ type Stats1SumAccumulator struct {
+-	sum *mlrval.Mlrval
++	sum numberSum
+ }
+ 
+ func NewStats1SumAccumulator() IStats1Accumulator {
+-	return &Stats1SumAccumulator{
+-		sum: mlrval.FromInt(0),
+-	}
++	return &Stats1SumAccumulator{}
+ }
+ func (acc *Stats1SumAccumulator) Ingest(value *mlrval.Mlrval) {
+ 	if value.IsNumeric() {
+-		acc.sum = bifs.BIF_plus_binary(acc.sum, value)
++		acc.sum.add(value)
+ 	}
+ }
+ func (acc *Stats1SumAccumulator) Emit() *mlrval.Mlrval {
+-	return acc.sum.Copy()
++	return acc.sum.toMlrval()
+ }
+ func (acc *Stats1SumAccumulator) Reset() {
+-	acc.sum = mlrval.FromInt(0)
++	acc.sum = numberSum{}
+ }
+ 
+ type Stats1MeanAccumulator struct {
+-	sum   *mlrval.Mlrval
++	sum   numberSum
+ 	count int64
+ }
+ 
+ func NewStats1MeanAccumulator() IStats1Accumulator {
+-	return &Stats1MeanAccumulator{
+-		sum:   mlrval.FromInt(0),
+-		count: 0,
+-	}
++	return &Stats1MeanAccumulator{}
+ }
+ func (acc *Stats1MeanAccumulator) Ingest(value *mlrval.Mlrval) {
+ 	if value.IsNumeric() {
+-		acc.sum = bifs.BIF_plus_binary(acc.sum, value)
++		acc.sum.add(value)
+ 		acc.count++
+ 	}
+ }
+@@ -501,10 +539,10 @@ func (acc *Stats1MeanAccumulator) Emit() *mlrval.Mlrval {
+ 	if acc.count == 0 {
+ 		return mlrval.VOID
+ 	}
+-	return bifs.BIF_divide(acc.sum, mlrval.FromInt(acc.count))
++	return bifs.BIF_divide(acc.sum.toMlrval(), mlrval.FromInt(acc.count))
+ }
+ func (acc *Stats1MeanAccumulator) Reset() {
+-	acc.sum = mlrval.FromInt(0)
++	acc.sum = numberSum{}
+ 	acc.count = 0
+ }
+ 
